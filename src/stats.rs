@@ -26,6 +26,15 @@ pub struct ZramStat {
 }
 
 impl ZramStat {
+    pub fn add(&self, other: &Self) -> Self {
+        Self {
+            original: self.original + other.original,
+            compressed: self.compressed + other.compressed,
+            used_total: self.used_total + other.used_total,
+            limit: self.limit + other.limit,
+        }
+    }
+
     /// Real compression ratio including allocator overhead.
     /// `None` until enough data (16 MiB) has been stored to be meaningful.
     pub fn ratio(&self) -> Option<f64> {

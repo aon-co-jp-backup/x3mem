@@ -11,13 +11,15 @@ x3mem - smartphone-style virtual RAM for Linux VPS servers
 USAGE:
   x3mem status                 show memory and swap
   x3mem plan   [OPTIONS]       show what apply would do (changes nothing)
-  x3mem apply  [OPTIONS]       enable virtual RAM (root)
+  x3mem apply  [--force] [OPTIONS]  enable virtual RAM (root)
+  x3mem daemon                 grow and shrink it as needed (root)
   x3mem revert [--force]       disable it and restore settings (root)
   x3mem serve  [--port N]      status page on 127.0.0.1 (default 8150)
+  x3mem hw                     show the CPU and GPU that were detected
 
 OPTIONS:
   --multiplier N       advertised memory / physical RAM, 1.5-4 (default 3)
-  --limit-percent N    max RAM used for compressed data, 10-75 (default 50)
+  --limit-percent N    max RAM used for compressed data, 10-75 (default 40)
 ";
 
 fn value<T: std::str::FromStr>(args: &[String], name: &str, default: T) -> Result<T, String> {
@@ -50,7 +52,10 @@ fn make_plan(args: &[String]) -> Result<Plan, String> {
         multiplier: value(args, "--multiplier", d.multiplier)?,
         limit_percent: value(args, "--limit-percent", d.limit_percent)?,
     };
-    Plan::new(stats::meminfo().map_err(|e| e.to_string())?.total_kb, options)
+    Plan::new(
+        stats::meminfo().map_err(|e| e.to_string())?.total_kb,
+        options,
+    )
 }
 
 fn dispatch(args: &[String]) -> Result<(), String> {
@@ -60,7 +65,10 @@ fn dispatch(args: &[String]) -> Result<(), String> {
         Some("status") => {
             check_flags(rest, &[], &[])?;
             let mem = stats::meminfo().map_err(io)?;
-            println!("RAM      {} kB ({} kB available)", mem.total_kb, mem.available_kb);
+            println!(
+                "RAM      {} kB ({} kB available)",
+                mem.total_kb, mem.available_kb
+            );
             for s in stats::swaps().map_err(io)? {
                 println!(
                     "swap     {} {} kB, {} kB used, priority {}",
@@ -78,29 +86,110 @@ fn dispatch(args: &[String]) -> Result<(), String> {
         Some("plan") => {
             let p = make_plan(rest)?;
             println!("physical RAM        {} kB", p.ram_kb);
-            println!("zram device size    {} kB", p.disksize_kb);
-            println!("zram RAM limit      {} kB", p.mem_limit_kb);
-            println!("nominal memory      {} kB", p.nominal_kb());
+            println!("max zram size       {} kB", p.max_disksize_kb);
+            println!("zram RAM budget     {} kB", p.budget_kb);
+            println!("chunk size          {} kB", p.chunk_kb);
+            println!("max nominal memory  {} kB", p.ram_kb + p.max_disksize_kb);
             for r in [2.0, 3.0, 4.0] {
-                println!("effective at {r}:1    {} kB", p.effective_kb(r));
+                println!(
+                    "zram allowed at {r}:1 {} kB",
+                    p.allowed_disksize_kb(Some(r))
+                );
             }
             if let Some(kind) = system::container() {
                 println!("WARNING: inside a container ({kind}); apply will refuse");
             }
         }
-        Some("apply") => println!("{}", system::apply(make_plan(rest)?)?),
+        Some("apply") => {
+            let force = rest.iter().any(|a| a == "--force");
+            let options: Vec<String> = rest.iter().filter(|a| *a != "--force").cloned().collect();
+            system::apply(make_plan(&options)?, force)?;
+        }
         Some("revert") => {
             check_flags(rest, &[], &["--force"])?;
-            println!("{}", system::revert(rest.iter().any(|a| a == "--force"))?);
+            system::revert(rest.iter().any(|a| a == "--force"))?;
+        }
+        Some("daemon") => {
+            check_flags(rest, &[], &[])?;
+            runtime()?.block_on(daemon())?;
         }
         Some("serve") => {
             check_flags(rest, &["--port"], &[])?;
-            web::serve(value(rest, "--port", 8150)?).map_err(io)?;
+            let port = value(rest, "--port", 8150)?;
+            runtime()?.block_on(web::serve(port)).map_err(io)?;
+        }
+        Some("hw") => {
+            check_flags(rest, &[], &[])?;
+            hardware();
         }
         Some("help" | "--help" | "-h") | None => print!("{USAGE}"),
         Some(other) => return Err(format!("unknown command: {other}\n\n{USAGE}")),
     }
     Ok(())
+}
+
+/// Multi-threaded: one worker per CPU.
+fn runtime() -> Result<tokio::runtime::Runtime, String> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("tokio: {e}"))
+}
+
+/// Keeps the daemon resident: it must still respond while the machine is swapping.
+fn lock_memory() {
+    let flags = libc::MCL_CURRENT | libc::MCL_FUTURE | libc::MCL_ONFAULT;
+    // SAFETY: mlockall takes no pointers.
+    if unsafe { libc::mlockall(flags) } != 0 {
+        eprintln!("x3mem: mlockall: {}", std::io::Error::last_os_error());
+    }
+}
+
+async fn daemon() -> Result<(), String> {
+    lock_memory();
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut term = signal(SignalKind::terminate()).map_err(|e| e.to_string())?;
+    let mut timer = tokio::time::interval(std::time::Duration::from_secs(5));
+    // swapoff can take long; do not fire a burst of ticks afterwards.
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Its first tick is immediate and, with nothing marked yet, only marks pages.
+    let mut idle_timer = tokio::time::interval(std::time::Duration::from_secs(3600));
+    idle_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    println!("x3mem daemon started");
+    loop {
+        tokio::select! {
+            _ = term.recv() => return Ok(()),
+            _ = tokio::signal::ctrl_c() => return Ok(()),
+            _ = timer.tick() => {}
+            _ = idle_timer.tick() => {
+                match tokio::task::spawn_blocking(system::recompress).await {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) => eprintln!("x3mem: recompress: {e}"),
+                    Err(e) => return Err(e.to_string()),
+                }
+                continue;
+            }
+        }
+        // Not inside select!: a change in progress is finished before stopping.
+        match tokio::task::spawn_blocking(system::tick).await {
+            Ok(Ok(Some(message))) => println!("x3mem: {message}"),
+            Ok(Ok(None)) => {}
+            Ok(Err(e)) => eprintln!("x3mem: {e}"),
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+}
+
+fn hardware() {
+    println!("CPU      {}", open_cpu::detect().summary());
+    if let Ok(n) = std::thread::available_parallelism() {
+        println!("threads  {n}");
+    }
+    let gpu = ["/dev/dri", "/dev/nvidia0"]
+        .iter()
+        .any(|p| std::path::Path::new(p).exists());
+    println!("GPU      {}", if gpu { "present" } else { "none" });
+    println!("note     zram compression runs on the CPUs in the kernel; no GPU is used");
 }
 
 fn main() {

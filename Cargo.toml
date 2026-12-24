@@ -1,12 +1,16 @@
 [package]
 name = "x3mem"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
+rust-version = "1.89"
 description = "Smartphone-style virtual RAM for Linux VPS servers, built on zram"
 license = "Apache-2.0"
 repository = "https://github.com/aon-co-jp/x3mem"
 
 [dependencies]
+libc = "0.2"
+open-cpu = { git = "https://github.com/aon-co-jp/open-cpu" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "signal", "sync"] }
 
 [profile.release]
 lto = true

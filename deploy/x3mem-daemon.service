@@ -1,0 +1,17 @@
+[Unit]
+# Emergency off switch: create this file, or boot with x3mem.disable.
+ConditionPathExists=!/etc/x3mem.disable
+ConditionKernelCommandLine=!x3mem.disable
+Description=x3mem daemon (grow and shrink virtual RAM)
+Requires=x3mem.service
+After=x3mem.service
+
+[Service]
+ExecStart=/usr/local/bin/x3mem daemon
+Restart=on-failure
+RestartSec=10
+OOMScoreAdjust=-900
+MemoryMin=8M
+
+[Install]
+WantedBy=multi-user.target
