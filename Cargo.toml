@@ -1,0 +1,13 @@
+[package]
+name = "x3mem"
+version = "0.1.0"
+edition = "2021"
+description = "Smartphone-style virtual RAM for Linux VPS servers, built on zram"
+license = "Apache-2.0"
+repository = "https://github.com/aon-co-jp/x3mem"
+
+[dependencies]
+
+[profile.release]
+lto = true
+strip = true

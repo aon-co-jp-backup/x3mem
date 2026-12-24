@@ -1,0 +1,12 @@
+[Unit]
+Description=x3mem virtual RAM (zram)
+After=local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/x3mem apply
+ExecStop=/usr/local/bin/x3mem revert
+
+[Install]
+WantedBy=multi-user.target

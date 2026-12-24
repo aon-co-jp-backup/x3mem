@@ -1,0 +1,15 @@
+[Unit]
+Description=x3mem status page
+After=network.target
+
+[Service]
+ExecStart=/usr/local/bin/x3mem serve --port 8150
+Restart=on-failure
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+MemoryMax=32M
+
+[Install]
+WantedBy=multi-user.target
