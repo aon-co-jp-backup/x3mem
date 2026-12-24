@@ -1,0 +1,23 @@
+# Optional and experimental. Not enabled by default.
+# 1. x3mem vram list
+# 2. echo 'X3MEM_VRAM_DEVICE=0000:01:00.0' > /etc/x3mem-vram.env
+# 3. systemctl enable --now x3mem-vram
+[Unit]
+Description=x3mem VRAM swap (experimental)
+After=x3mem.service
+ConditionPathExists=/etc/x3mem-vram.env
+ConditionPathExists=!/etc/x3mem.disable
+ConditionKernelCommandLine=!x3mem.disable
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/x3mem-vram.env
+ExecStart=/usr/local/bin/x3mem vram serve --device ${X3MEM_VRAM_DEVICE}
+# The server holds swapped pages: never kill it while swapoff is running.
+KillMode=mixed
+TimeoutStopSec=infinity
+SendSIGKILL=no
+OOMScoreAdjust=-1000
+
+[Install]
+WantedBy=multi-user.target

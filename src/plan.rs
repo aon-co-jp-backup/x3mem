@@ -14,6 +14,9 @@ pub struct Options {
     pub multiplier: f64,
     /// RAM that compressed pages may occupy, in percent of physical RAM.
     pub limit_percent: u64,
+    /// Storage-backed swap file, in percent of physical RAM. 0 turns it off;
+    /// 100 gives a file as large as RAM, roughly doubling usable memory.
+    pub extend_percent: u64,
 }
 
 impl Default for Options {
@@ -21,6 +24,7 @@ impl Default for Options {
         Self {
             multiplier: 3.0,
             limit_percent: 40,
+            extend_percent: 0,
         }
     }
 }
@@ -32,6 +36,8 @@ pub struct Plan {
     pub max_disksize_kb: u64,
     pub budget_kb: u64,
     pub chunk_kb: u64,
+    /// Size of the storage-backed swap file (0 = none).
+    pub extend_kb: u64,
 }
 
 impl Plan {
@@ -42,6 +48,9 @@ impl Plan {
         if !(10..=75).contains(&options.limit_percent) {
             return Err("--limit-percent must be between 10 and 75".into());
         }
+        if options.extend_percent > 200 {
+            return Err("--extend-percent must be between 0 and 200".into());
+        }
         let budget_kb = ram_kb * options.limit_percent / 100;
         Ok(Self {
             options,
@@ -49,6 +58,7 @@ impl Plan {
             max_disksize_kb: (ram_kb as f64 * (options.multiplier - 1.0)) as u64,
             budget_kb,
             chunk_kb: (ram_kb / 4).min(budget_kb),
+            extend_kb: ram_kb * options.extend_percent / 100,
         })
     }
 
@@ -213,10 +223,23 @@ mod tests {
                 1000,
                 Options {
                     multiplier,
-                    limit_percent
+                    limit_percent,
+                    extend_percent: 0
                 }
             )
             .is_err());
         }
+    }
+
+    #[test]
+    fn extension_is_a_share_of_ram() {
+        let o = |extend_percent| Options {
+            multiplier: 3.0,
+            limit_percent: 40,
+            extend_percent,
+        };
+        assert_eq!(Plan::new(1000, o(100)).unwrap().extend_kb, 1000);
+        assert_eq!(Plan::new(1000, o(0)).unwrap().extend_kb, 0);
+        assert!(Plan::new(1000, o(201)).is_err());
     }
 }

@@ -1,0 +1,6 @@
+id=x3mem
+name=x3mem virtual memory
+version=0.3.0
+versionCode=300
+author=aon-co-jp
+description=zram-based virtual memory for already-rooted devices (not verified on real hardware)

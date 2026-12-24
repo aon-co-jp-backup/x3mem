@@ -2,7 +2,7 @@
 
 [English version](README.md)
 
-Linux の VPS サーバー向けの、スマホ風「仮想メモリ拡張」です。Rust 製です（非同期処理、CPU ごとに tokio のワーカーが 1 つ）。
+Linux（VPS・サーバー・パソコン）向けの、メモリ圧縮とスマホ風「仮想メモリ拡張」です。Rust 製です（非同期処理、CPU ごとに tokio のワーカーが 1 つ）。
 稼働状況ページ: https://easy-web.tokyo/x3mem
 
 ## できること、できないこと
@@ -45,10 +45,13 @@ x3mem apply                  # enable (root)
 x3mem daemon                 # grow and shrink it as needed (root)
 x3mem revert                 # disable and restore settings (root)
 x3mem serve --port 8150      # status page on 127.0.0.1
+x3mem doctor
+x3mem vram list
+x3mem vram serve --device <pci address> [--size-mib N]
 x3mem hw                     # detected CPU and GPU
 ```
 
-`plan` と `apply` のオプション: `--multiplier 1.5..4`（初期値 3）、`--limit-percent 10..75`（初期値 40）。
+`plan` と `apply` のオプション: `--multiplier 1.5..4`（初期値 3）、`--limit-percent 10..75`（初期値 40）。 `--extend-percent 0..200`（既定 0）も指定できます。
 
 ## 仕組み
 
@@ -60,7 +63,7 @@ x3mem hw                     # detected CPU and GPU
 
 退避中のデータが空きメモリに収まらない場合、`revert` は実行を拒否します（`--force` で強制できます）。システムのシャットダウン中は、再起動が止まらないように x3mem 自身の swapoff を省略します。ただし systemd がスワップを解除することはあります。デバイスが一時的に使用中の場合、`revert` は再試行します。2 つの設定はデバイスを削除する前に元に戻すため、削除が失敗または中断しても戻った状態になります。デバイスが残った場合は、もう一度 `revert` を実行してください。
 
-圧縮はカーネル内で CPU が行います。GPU は使いません。カーネルの zram は CUDA で高速化できず、Linux には DirectX がありません。
+圧縮はカーネル内で CPU が行います。圧縮には GPU を使いません（下の実験的な VRAM スワップを参照）。カーネルの zram は CUDA で高速化できず、Linux には DirectX がありません。
 
 ## 安全対策
 
@@ -71,6 +74,87 @@ x3mem hw                     # detected CPU and GPU
 ## 稼働状況ページ
 
 サーバー側で生成する HTML です。REST API も JavaScript も使わず、このページからは何も変更できません。`127.0.0.1` だけで待ち受けるので、パスの接頭辞を取り除くリバースプロキシ経由で公開してください。
+
+導入前のメモリ状況を表示するには、`/etc/x3mem.before` にプレーンテキストで書いてください（誰でも読めるモード 644）。ページの「導入前 / Before x3mem」に表示されます。ファイルがなければ、この欄は出ません。
+
+## 仮想メモリ（ディスク利用）
+
+`--extend-percent N`（0〜200、既定は 0）を指定すると、圧縮に加えて、RAM の N % の大きさのスワップファイルを `/var/lib/x3mem/swapfile` に作ります。`200` なら RAM の 2 倍が追加されます。実体はディスクなので、RAM よりずっと低速です。ディスクスワップが一つもないシステムでは、`--force` を付けない限り `apply` は拒否します。
+
+```bash
+x3mem apply --extend-percent 200
+swapon --show
+```
+
+```bash
+# /etc/systemd/system/x3mem.service
+ExecStart=/usr/local/bin/x3mem apply --extend-percent 200
+```
+
+## GPU メモリ（VRAM）スワップ（実験的機能）
+
+初期状態では無効です。**ドライバーが結び付いていない** PCI ディスプレイデバイスのメモリ窓（BAR）をスワップとして使います。使えるのは BAR の大きさだけで、VRAM 全体とは限りません。
+
+```bash
+install -m 644 deploy/x3mem-vram.service /etc/systemd/system/
+x3mem vram list
+echo 'X3MEM_VRAM_DEVICE=0000:01:00.0' > /etc/x3mem-vram.env
+systemctl daemon-reload
+systemctl enable --now x3mem-vram
+```
+
+実際の GPU では未検証です。スワップ使用中に VRAM サーバーが強制終了されると、そこにページを持つプロセスは強制終了されます。GPU のないサーバーでは使えません。
+
+## 対応する機器
+
+| 機器 | 対応 |
+|---|---|
+| root 権限のある Linux の VPS・物理サーバー | 対応 |
+| root 権限のある Linux パソコン | 対応 |
+| root 権限のない共用レンタルサーバー | 非対応 |
+| root 化済みの Android スマホ・タブレット | 実験的（実機未検証） |
+| root 化していない Android、iPhone、iPad、Windows、macOS | 非対応 |
+
+`x3mem doctor` を実行すると、その機器で x3mem が動くか、動かない場合は理由が分かります。読み取りだけを行います。
+
+ゲームやローカル LLM では、使える容量は増えますが、速くはなりません。ゲームや LLM ランタイムから見える GPU メモリも増えません。
+
+## 導入前と導入後（実際の VPS）
+
+AlmaLinux 10、3 vCPU、RAM 1702 MB、GPU なし。値はその時点のもので、負荷により変わります。
+
+| (MB) | RAM 使用 | RAM 利用可能 | スワップ合計 | スワップ使用 | スワップ空き |
+|---|---|---|---|---|---|
+| 導入前 | 786 | 916 | 2047 | 1728 | 319 |
+| 圧縮のみ（100%） | 665 | 1037 | 4176 | 2029 | 2146 |
+| 圧縮（3 倍）＋仮想メモリ 200% | 718 | 984 | 5879 | 2018 | 3860 |
+
+導入前からあるディスクスワップはほぼ満杯で、圧縮を入れてもすぐには空きません。スワップファイルはディスクを約 3.3 GB 使います。
+
+## Android（root 化済みの端末のみ）
+
+x3mem はブートローダーの解除もデータの消去も行いません。**ブートローダーを解除すると、ほぼすべての端末で全データが消去されます**。ソフトウェアでは防げないため、解除手順は掲載しません。root 化していない端末では、メーカー標準の「RAM Plus」「メモリ拡張」を使ってください。
+
+root 化済みの端末向けに、Magisk モジュールのひな形が `deploy/android/magisk` にあります。Android 用の実行ファイルは同梱していません。お使いの端末向けに `x3mem` をご自身でビルドし、`service.sh` と同じ場所に置いてください。`/data/adb/x3mem/disable` を作成すると起動しなくなります。実機では未検証です。
+
+## スマホのバックアップ
+
+`deploy/android/backup.sh` は root なしの Termux で動きます。コピーするだけで、何も削除せず、メールの自動送信もしません。
+
+```sh
+termux-setup-storage
+pkg install rclone
+rclone config
+sh backup.sh cloud gdrive:phone-backup server:phone-backup
+sh backup.sh archive
+sh backup.sh mail DCIM/Camera
+```
+
+- `cloud`: 2 つの rclone リモート（例: Google ドライブと、SFTP/FTPS のレンタルサーバー）へコピーし、それぞれ照合します。
+- `archive`: `Download/x3mem-backup` に SHA-256 付きの `tar.gz` を作ります。お使いの FTP アプリでアップロードできます（FTPS か SFTP を推奨）。
+- `mail`: 圧縮して 18 MB ずつに分割し（`PART_MB` で変更可）、チェックサムと、復元手順を書いた `RESTORE.txt` を作ります。1 通に 1 つ添付して、自分宛てに送ってください。
+
+制限: アプリ専用データ（チャット、ゲームのセーブ、認証アプリの鍵、銀行アプリ）、SMS、連絡先は**含まれません**。そのため「何も失われない」ことは保証できません。圧縮ファイルは暗号化されません。APK を含むと Gmail に拒否される可能性があります。大きなフォルダーは数百個に分割されるため、`mail` は小さくて大事なフォルダーに使ってください。Gmail と Google ドライブは容量もアカウントも共通なので、独立した二重化にはなりません。一度は復元して確認してください。実機と実際のメール送信では未検証です。
 
 ## ライセンス
 

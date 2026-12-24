@@ -2,7 +2,7 @@
 
 [日本語版はこちら](README.japan.md)
 
-Smartphone-style "virtual RAM" for Linux VPS servers, written in Rust (async, one tokio worker per CPU).
+Compressed memory and smartphone-style "virtual RAM" for Linux (VPS, servers, PCs), written in Rust (async, one tokio worker per CPU).
 Live status page: https://easy-web.tokyo/x3mem
 
 ## What it does, and what it does not
@@ -45,10 +45,13 @@ x3mem apply                  # enable (root)
 x3mem daemon                 # grow and shrink it as needed (root)
 x3mem revert                 # disable and restore settings (root)
 x3mem serve --port 8150      # status page on 127.0.0.1
+x3mem doctor
+x3mem vram list
+x3mem vram serve --device <pci address> [--size-mib N]
 x3mem hw                     # detected CPU and GPU
 ```
 
-Options for `plan` and `apply`: `--multiplier 1.5..4` (default 3) and `--limit-percent 10..75` (default 40).
+Options for `plan` and `apply`: `--multiplier 1.5..4` (default 3), `--limit-percent 10..75` (default 40), and `--extend-percent 0..200` (default 0).
 
 ## How it works
 
@@ -60,7 +63,7 @@ Options for `plan` and `apply`: `--multiplier 1.5..4` (default 3) and `--limit-p
 
 `revert` refuses to run when the swapped data would not fit in the available RAM (`--force` overrides this). While the system is shutting down, x3mem skips its own swapoff to avoid stalling the reboot; systemd may still deactivate the swap itself. `revert` retries while a device is briefly busy. It restores both settings before removing the devices, so they are back even if removal fails or is interrupted; run `revert` again to remove any device that is left.
 
-Compression runs on the CPUs inside the kernel. GPUs are not used: CUDA cannot accelerate kernel zram, and Linux has no DirectX.
+Compression runs on the CPUs inside the kernel. GPUs are not used for compression (see the experimental VRAM swap below): CUDA cannot accelerate kernel zram, and Linux has no DirectX.
 
 ## Safety
 
@@ -71,6 +74,87 @@ Compression runs on the CPUs inside the kernel. GPUs are not used: CUDA cannot a
 ## Status page
 
 The page is server-rendered HTML: no REST API, no JavaScript, and nothing can be changed through it. It listens on `127.0.0.1` only; publish it through a reverse proxy that strips the path prefix.
+
+To show the memory status from before installation, write it as plain text to `/etc/x3mem.before` (world-readable, mode 644). The page shows it under "導入前 / Before x3mem"; without the file the section is omitted.
+
+## Virtual memory (disk-backed)
+
+`--extend-percent N` (0-200, default 0) adds a swap file at `/var/lib/x3mem/swapfile`, N percent of RAM, on top of compression. `200` adds twice the RAM size. It is real disk space, so it is much slower than RAM. `apply` refuses on a system with no existing disk swap unless you add `--force`.
+
+```bash
+x3mem apply --extend-percent 200
+swapon --show
+```
+
+```bash
+# /etc/systemd/system/x3mem.service
+ExecStart=/usr/local/bin/x3mem apply --extend-percent 200
+```
+
+## GPU memory (VRAM) swap — experimental
+
+Off by default. It can use the memory window (BAR) of a PCI display device that has **no driver bound**, as swap. Only the BAR size is usable, not necessarily all VRAM.
+
+```bash
+install -m 644 deploy/x3mem-vram.service /etc/systemd/system/
+x3mem vram list
+echo 'X3MEM_VRAM_DEVICE=0000:01:00.0' > /etc/x3mem-vram.env
+systemctl daemon-reload
+systemctl enable --now x3mem-vram
+```
+
+Not verified on a real GPU. If the VRAM server is killed while the swap is in use, processes holding pages there are killed. A server without a GPU cannot use this.
+
+## Supported devices
+
+| Device | Support |
+|---|---|
+| Linux VPS or physical server with root | Yes |
+| Linux PC with root | Yes |
+| Shared rental server without root | No |
+| Android phone or tablet, already rooted | Experimental, not verified on a real device |
+| Android without root, iPhone, iPad, Windows, macOS | No |
+
+Run `x3mem doctor` to see whether this machine can run x3mem and why not. It only reads.
+
+Games and local LLMs get more usable capacity, not more speed. x3mem does not increase GPU memory seen by games or LLM runtimes.
+
+## Before and after (a real VPS)
+
+AlmaLinux 10, 3 vCPU, 1702 MB RAM, no GPU. Values are snapshots and change with load.
+
+| (MB) | RAM used | RAM available | swap total | swap used | swap free |
+|---|---|---|---|---|---|
+| Before x3mem | 786 | 916 | 2047 | 1728 | 319 |
+| Compression only (100%) | 665 | 1037 | 4176 | 2029 | 2146 |
+| Compression (3x) + virtual memory 200% | 718 | 984 | 5879 | 2018 | 3860 |
+
+The disk swap that existed before is almost full, and compression does not empty it at once. The swap file takes about 3.3 GB of disk.
+
+## Android (already-rooted devices only)
+
+x3mem never unlocks a bootloader and never wipes data. **Unlocking a bootloader erases all data on almost every device**, and no software can prevent that, so no unlock procedure is given here. If your phone is not rooted, use the vendor's built-in "RAM Plus" / "memory extension" setting.
+
+For rooted devices, a Magisk module skeleton is in `deploy/android/magisk`. No Android binary is shipped: build `x3mem` for your device yourself and place it next to `service.sh`. Create `/data/adb/x3mem/disable` to stop it from starting. Not verified on a real device.
+
+## Phone backup
+
+`deploy/android/backup.sh` runs in Termux without root. It only copies; it deletes nothing and sends no mail by itself.
+
+```sh
+termux-setup-storage
+pkg install rclone
+rclone config
+sh backup.sh cloud gdrive:phone-backup server:phone-backup
+sh backup.sh archive
+sh backup.sh mail DCIM/Camera
+```
+
+- `cloud`: copies to two rclone remotes (for example Google Drive and a rental server over SFTP/FTPS) and checks each copy.
+- `archive`: makes a `tar.gz` with SHA-256 in `Download/x3mem-backup`, to upload with any FTP app (prefer FTPS or SFTP).
+- `mail`: compresses and splits into 18 MB parts (`PART_MB` changes it) with checksums and restore steps in `RESTORE.txt`. Attach one part per mail and send it to yourself.
+
+Limits: app-private data (chats, game saves, authenticator keys, banking apps), SMS and contacts are **not** included, so this cannot guarantee that nothing is ever lost. Archives are not encrypted. Gmail may block archives that contain APK files. Large folders make hundreds of parts, so use `mail` for small important folders. Gmail and Google Drive share one quota and one account, so they are not two independent copies. Restore once to check. Not verified on a real phone or with real mail sending.
 
 ## License
 

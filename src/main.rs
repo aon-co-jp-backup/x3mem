@@ -1,6 +1,8 @@
+mod doctor;
 mod plan;
 mod stats;
 mod system;
+mod vram;
 mod web;
 
 use plan::{Options, Plan};
@@ -16,10 +18,16 @@ USAGE:
   x3mem revert [--force]       disable it and restore settings (root)
   x3mem serve  [--port N]      status page on 127.0.0.1 (default 8150)
   x3mem hw                     show the CPU and GPU that were detected
+  x3mem doctor                 check whether x3mem can work on this device
+  x3mem vram list              show GPU memory that could be used as swap
+  x3mem vram serve --device <pci address> [--size-mib N]
+                               use it as swap (experimental)
 
 OPTIONS:
   --multiplier N       advertised memory / physical RAM, 1.5-4 (default 3)
   --limit-percent N    max RAM used for compressed data, 10-75 (default 40)
+  --extend-percent N   add disk-backed virtual memory, % of RAM, 0-200
+                       (default 0 = off; 100 about doubles the memory)
 ";
 
 fn value<T: std::str::FromStr>(args: &[String], name: &str, default: T) -> Result<T, String> {
@@ -46,11 +54,16 @@ fn check_flags(args: &[String], with_value: &[&str], switches: &[&str]) -> Resul
 }
 
 fn make_plan(args: &[String]) -> Result<Plan, String> {
-    check_flags(args, &["--multiplier", "--limit-percent"], &[])?;
+    check_flags(
+        args,
+        &["--multiplier", "--limit-percent", "--extend-percent"],
+        &[],
+    )?;
     let d = Options::default();
     let options = Options {
         multiplier: value(args, "--multiplier", d.multiplier)?,
         limit_percent: value(args, "--limit-percent", d.limit_percent)?,
+        extend_percent: value(args, "--extend-percent", d.extend_percent)?,
     };
     Plan::new(
         stats::meminfo().map_err(|e| e.to_string())?.total_kb,
@@ -90,6 +103,7 @@ fn dispatch(args: &[String]) -> Result<(), String> {
             println!("zram RAM budget     {} kB", p.budget_kb);
             println!("chunk size          {} kB", p.chunk_kb);
             println!("max nominal memory  {} kB", p.ram_kb + p.max_disksize_kb);
+            println!("disk virtual memory {} kB", p.extend_kb);
             for r in [2.0, 3.0, 4.0] {
                 println!(
                     "zram allowed at {r}:1 {} kB",
@@ -118,6 +132,8 @@ fn dispatch(args: &[String]) -> Result<(), String> {
             let port = value(rest, "--port", 8150)?;
             runtime()?.block_on(web::serve(port)).map_err(io)?;
         }
+        Some("vram") => vram::run(rest)?,
+        Some("doctor") => doctor::run()?,
         Some("hw") => {
             check_flags(rest, &[], &[])?;
             hardware();
@@ -155,17 +171,26 @@ async fn daemon() -> Result<(), String> {
     // Its first tick is immediate and, with nothing marked yet, only marks pages.
     let mut idle_timer = tokio::time::interval(std::time::Duration::from_secs(3600));
     idle_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Recompression runs beside the ticks; never more than one at a time.
+    let mut recompression: Option<tokio::task::JoinHandle<Result<usize, String>>> = None;
     println!("x3mem daemon started");
-    loop {
+    let result = loop {
         tokio::select! {
-            _ = term.recv() => return Ok(()),
-            _ = tokio::signal::ctrl_c() => return Ok(()),
+            _ = term.recv() => break Ok(()),
+            _ = tokio::signal::ctrl_c() => break Ok(()),
             _ = timer.tick() => {}
             _ = idle_timer.tick() => {
-                match tokio::task::spawn_blocking(system::recompress).await {
+                if recompression.is_none() {
+                    recompression = Some(tokio::task::spawn_blocking(system::recompress));
+                }
+                continue;
+            }
+            done = async { recompression.as_mut().unwrap().await }, if recompression.is_some() => {
+                recompression = None;
+                match done {
                     Ok(Ok(_)) => {}
                     Ok(Err(e)) => eprintln!("x3mem: recompress: {e}"),
-                    Err(e) => return Err(e.to_string()),
+                    Err(e) => break Err(e.to_string()),
                 }
                 continue;
             }
@@ -175,9 +200,14 @@ async fn daemon() -> Result<(), String> {
             Ok(Ok(Some(message))) => println!("x3mem: {message}"),
             Ok(Ok(None)) => {}
             Ok(Err(e)) => eprintln!("x3mem: {e}"),
-            Err(e) => return Err(e.to_string()),
+            Err(e) => break Err(e.to_string()),
         }
+    };
+    // A write to sysfs cannot be cancelled: let it finish before exiting.
+    if let Some(running) = recompression {
+        let _ = running.await;
     }
+    result
 }
 
 fn hardware() {

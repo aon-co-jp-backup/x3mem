@@ -1,4 +1,5 @@
-//! Changes to the running system: create, grow and remove zram swap devices.
+//! Changes to the running system: create, grow and remove zram swap devices,
+//! and the optional storage-backed swap file.
 //!
 //! zram is added in small chunks and no `mem_limit` is set: a zram device that
 //! hits its limit fails writes, and failed swap writes can hang the server.
@@ -6,7 +7,7 @@
 use crate::plan::{self, Action, Chunk, Options, Plan, PRIORITY, SWAPPINESS_NORMAL};
 use crate::stats::{self, ZramStat};
 use std::{
-    fs::{self, File},
+    fs::{self, File, TryLockError},
     io,
     path::Path,
     process::Command,
@@ -14,7 +15,44 @@ use std::{
     time::Duration,
 };
 
-const STATE_DIR: &str = "/run/x3mem";
+/// Android keeps device nodes under /dev/block, has no /run or /var/lib,
+/// and /etc is read-only, so a few paths differ there.
+pub fn android() -> bool {
+    std::path::Path::new("/system/build.prop").exists()
+}
+
+fn zram_node(id: u32) -> String {
+    if android() {
+        format!("/dev/block/zram{id}")
+    } else {
+        format!("/dev/zram{id}")
+    }
+}
+
+fn state_dir() -> &'static str {
+    if android() {
+        "/dev/x3mem"
+    } else {
+        "/run/x3mem"
+    }
+}
+
+fn extension_dir() -> &'static str {
+    if android() {
+        "/data/adb/x3mem"
+    } else {
+        "/var/lib/x3mem"
+    }
+}
+
+/// The only swap file x3mem ever creates or removes.
+pub fn extension_path() -> &'static str {
+    if android() {
+        "/data/adb/x3mem/swapfile"
+    } else {
+        "/var/lib/x3mem/swapfile"
+    }
+}
 const SWAPPINESS: &str = "/proc/sys/vm/swappiness";
 const PAGE_CLUSTER: &str = "/proc/sys/vm/page-cluster";
 
@@ -26,6 +64,8 @@ struct State {
     old_page_cluster: String,
     options: Options,
     devices: Vec<String>,
+    /// The storage-backed swap file, when one is active.
+    extension: Option<String>,
 }
 
 impl State {
@@ -41,6 +81,9 @@ impl State {
             text.push_str(dev);
             text.push('\n');
         }
+        if let Some(path) = &self.extension {
+            text.push_str(&format!("file {path}\n"));
+        }
         text
     }
 
@@ -48,6 +91,9 @@ impl State {
     /// can remove a device that V1 created.
     fn decode(text: &str) -> Option<State> {
         let mut lines = text.lines();
+        let extension = text
+            .lines()
+            .find_map(|l| l.strip_prefix("file ").map(String::from));
         let mut f = lines.next()?.split_whitespace();
         let first = f.next()?;
         if first == "v2" {
@@ -57,8 +103,13 @@ impl State {
                 options: Options {
                     multiplier: f.next()?.parse().ok()?,
                     limit_percent: f.next()?.parse().ok()?,
+                    ..Options::default()
                 },
-                devices: lines.filter(|l| !l.is_empty()).map(String::from).collect(),
+                devices: lines
+                    .filter(|l| !l.is_empty() && !l.starts_with("file "))
+                    .map(String::from)
+                    .collect(),
+                extension,
             })
         } else {
             let id: u32 = first.parse().ok()?;
@@ -66,14 +117,15 @@ impl State {
                 old_swappiness: f.next()?.to_string(),
                 old_page_cluster: f.next()?.to_string(),
                 options: Options::default(),
-                devices: vec![format!("/dev/zram{id}")],
+                devices: vec![zram_node(id)],
+                extension: None,
             })
         }
     }
 }
 
 fn state_file() -> String {
-    format!("{STATE_DIR}/state")
+    format!("{}/state", state_dir())
 }
 
 fn state() -> Option<State> {
@@ -81,18 +133,43 @@ fn state() -> Option<State> {
 }
 
 fn save(state: &State) -> Result<(), String> {
-    let tmp = format!("{STATE_DIR}/state.tmp");
+    let tmp = format!("{}/state.tmp", state_dir());
     write(&tmp, &state.encode())?;
     fs::rename(&tmp, state_file()).map_err(|e| format!("{}: {e}", state_file()))
+}
+
+fn lock_file(name: &str) -> Result<File, String> {
+    let dir = state_dir();
+    fs::create_dir_all(dir).map_err(|e| format!("{dir}: {e}"))?;
+    let path = format!("{dir}/{name}");
+    File::create(&path).map_err(|e| format!("{path}: {e}"))
 }
 
 /// Keeps `apply`, `revert` and the daemon from changing devices at the same time.
 /// The lock is released when the returned file is dropped.
 fn lock() -> Result<File, String> {
-    fs::create_dir_all(STATE_DIR).map_err(|e| format!("{STATE_DIR}: {e}"))?;
-    let path = format!("{STATE_DIR}/lock");
-    let file = File::create(&path).map_err(|e| format!("{path}: {e}"))?;
-    file.lock().map_err(|e| format!("{path}: {e}"))?;
+    let file = lock_file("lock")?;
+    file.lock().map_err(|e| format!("lock: {e}"))?;
+    Ok(file)
+}
+
+/// `Ok(None)` when another process or thread holds the lock.
+fn try_lock(name: &str) -> Result<Option<File>, String> {
+    let file = lock_file(name)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(e)) => Err(format!("{name}: {e}")),
+    }
+}
+
+/// Held while pages are recompressed. Devices must not be removed meanwhile.
+const RECOMPRESS_LOCK: &str = "recompress.lock";
+
+/// Waits for a running recompression to end.
+fn recompress_lock() -> Result<File, String> {
+    let file = lock_file(RECOMPRESS_LOCK)?;
+    file.lock().map_err(|e| format!("{RECOMPRESS_LOCK}: {e}"))?;
     Ok(file)
 }
 
@@ -115,7 +192,7 @@ pub fn zram_stat() -> Option<ZramStat> {
     stat_of(&state()?.devices)
 }
 
-fn run(cmd: &str, args: &[&str]) -> Result<String, String> {
+pub fn run(cmd: &str, args: &[&str]) -> Result<String, String> {
     let out = Command::new(cmd)
         .args(args)
         .output()
@@ -159,9 +236,20 @@ pub fn container() -> Option<String> {
     run("systemd-detect-virt", &["--container"]).ok()
 }
 
+/// After hot_add, udev or ueventd creates the node a moment later.
+fn wait_for_node(dev: &str) {
+    for _ in 0..50 {
+        if std::path::Path::new(dev).exists() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
 fn setup_device(id: u32, size_kb: u64) -> Result<(), String> {
     let sys = format!("/sys/block/zram{id}");
-    let dev = format!("/dev/zram{id}");
+    let dev = zram_node(id);
+    wait_for_node(&dev);
     let algorithms = read(&format!("{sys}/comp_algorithm"))?;
     // Both attributes can only be changed before disksize is set.
     let recomp = format!("{sys}/recomp_algorithm");
@@ -184,19 +272,42 @@ fn setup_device(id: u32, size_kb: u64) -> Result<(), String> {
 /// Returns the number of devices handled.
 pub fn recompress() -> Result<usize, String> {
     require_root()?;
-    let _lock = lock()?;
+    // Recompression can take long: keep the main lock only to read the state, so
+    // the daemon can still add swap meanwhile. Only device removal has to wait.
+    let main_lock = lock()?;
+    let Some(_recompressing) = try_lock(RECOMPRESS_LOCK)? else {
+        return Ok(0);
+    };
     let Some(state) = state() else {
         return Ok(0);
     };
+    drop(main_lock);
     let mem = stats::meminfo().map_err(|e| e.to_string())?;
     if !plan::can_recompress(mem.total_kb, mem.available_kb) {
         return Ok(0);
     }
+    // One thread per device: each write blocks until its device is done.
+    let results: Vec<_> = std::thread::scope(|scope| {
+        let workers: Vec<_> = state
+            .devices
+            .iter()
+            .map(|dev| {
+                let sys = format!("/sys/block/{}", device_name(dev));
+                scope.spawn(move || recompress_device(&sys))
+            })
+            .collect();
+        workers
+            .into_iter()
+            .map(|w| {
+                w.join()
+                    .unwrap_or_else(|_| Err("recompression thread panicked".into()))
+            })
+            .collect()
+    });
     let mut count = 0;
     let mut errors = Vec::new();
-    for dev in &state.devices {
-        let sys = format!("/sys/block/{}", device_name(dev));
-        match recompress_device(&sys) {
+    for result in results {
+        match result {
             Ok(true) => count += 1,
             Ok(false) => {}
             Err(e) => errors.push(e),
@@ -227,10 +338,10 @@ fn add_chunk(size_kb: u64) -> Result<String, String> {
         .parse()
         .map_err(|_| "hot_add returned no device id".to_string())?;
     if let Err(e) = setup_device(id, size_kb) {
-        let _ = remove_device(&format!("/dev/zram{id}"));
+        let _ = remove_device(&zram_node(id));
         return Err(e);
     }
-    Ok(format!("/dev/zram{id}"))
+    Ok(zram_node(id))
 }
 
 fn remove_device(dev: &str) -> Result<(), String> {
@@ -263,6 +374,90 @@ fn retry_busy(
     op()
 }
 
+// The swap file on storage that extends memory, like a phone's "RAM plus".
+
+/// Free space that must remain on the filesystem after the file is created.
+const DISK_MARGIN_KB: u64 = 2 * 1024 * 1024;
+
+fn extension_active() -> Option<u64> {
+    stats::swaps()
+        .ok()?
+        .into_iter()
+        .find(|s| s.name == extension_path())
+        .map(|s| s.used_kb)
+}
+
+/// Removes a file left behind by a reboot. An active one is left alone.
+fn remove_stale_extension() {
+    if extension_active().is_none() {
+        let _ = fs::remove_file(extension_path());
+    } else {
+        eprintln!(
+            "warning: {} is already in use as swap; leaving it",
+            extension_path()
+        );
+    }
+}
+
+fn free_disk_kb(dir: &str) -> Result<u64, String> {
+    let out = std::process::Command::new("df")
+        .args(["-Pk", dir])
+        .output()
+        .map_err(|e| format!("df: {e}"))?;
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .nth(1)
+        .and_then(|l| l.split_whitespace().nth(3)?.parse().ok())
+        .ok_or_else(|| "cannot read free disk space".to_string())
+}
+
+fn add_extension(size_kb: u64) -> Result<(), String> {
+    if extension_active().is_some() {
+        return Err(format!("{} is already in use", extension_path()));
+    }
+    let dir = extension_dir();
+    fs::create_dir_all(dir).map_err(|e| format!("{dir}: {e}"))?;
+    let free = free_disk_kb(dir)?;
+    if free < size_kb + DISK_MARGIN_KB {
+        return Err(format!(
+            "not enough disk space: {} MiB free, {} MiB needed",
+            free / 1024,
+            (size_kb + DISK_MARGIN_KB) / 1024
+        ));
+    }
+    let made = run(
+        "fallocate",
+        &["-l", &format!("{size_kb}KiB"), extension_path()],
+    )
+    .and_then(|_| run("chmod", &["600", extension_path()]))
+    .and_then(|_| run("mkswap", &[extension_path()]))
+    // Below zram, above ordinary disk swap.
+    .and_then(|_| run("swapon", &["-p", "10", extension_path()]));
+    if made.is_err() {
+        let _ = fs::remove_file(extension_path());
+    }
+    made.map(|_| ())
+}
+
+fn remove_extension(force: bool) -> Result<(), String> {
+    if let Some(used_kb) = extension_active() {
+        let mem = stats::meminfo().map_err(|e| e.to_string())?;
+        if !force && used_kb + mem.total_kb / 20 > mem.available_kb {
+            return Err(format!(
+                "not enough free RAM to take back {} MiB from {}; stop some programs or use --force",
+                used_kb / 1024, extension_path()
+            ));
+        }
+        run("swapoff", &[extension_path()])?;
+    }
+    match fs::remove_file(extension_path()) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(format!("{}: {e}", extension_path()))
+        }
+        _ => Ok(()),
+    }
+}
+
 pub fn apply(plan: Plan, force: bool) -> Result<(), String> {
     require_root()?;
     if let Some(kind) = container() {
@@ -271,13 +466,15 @@ pub fn apply(plan: Plan, force: bool) -> Result<(), String> {
         ));
     }
     let _lock = lock()?;
+    let _no_recompression = recompress_lock()?;
     if state().is_some() {
         return Err("already active; run `x3mem revert` first".into());
     }
+    remove_stale_extension();
     let disk_swap = stats::swaps()
         .map_err(|e| e.to_string())?
         .iter()
-        .any(|s| !s.name.contains("zram"));
+        .any(|s| !s.name.contains("zram") && s.name != extension_path());
     if !force {
         let mem = stats::meminfo().map_err(|e| e.to_string())?;
         plan::check_apply(mem.total_kb, mem.available_kb, disk_swap)?;
@@ -286,11 +483,12 @@ pub fn apply(plan: Plan, force: bool) -> Result<(), String> {
     let old_swappiness = read(SWAPPINESS)?;
     let old_page_cluster = read(PAGE_CLUSTER)?;
     let dev = add_chunk(plan.chunk_kb)?;
-    let state = State {
+    let mut state = State {
         old_swappiness,
         old_page_cluster,
         options: plan.options,
         devices: vec![dev.clone()],
+        extension: None,
     };
     if let Err(e) = save(&state) {
         let _ = run("swapoff", &[&dev]);
@@ -302,6 +500,20 @@ pub fn apply(plan: Plan, force: bool) -> Result<(), String> {
     if !disk_swap {
         println!("WARNING: no disk swap; keep a swap file as a last resort");
     }
+    if plan.extend_kb > 0 {
+        match add_extension(plan.extend_kb) {
+            Ok(()) => {
+                state.extension = Some(extension_path().to_string());
+                save(&state)?;
+                println!(
+                    "added {} MiB of storage-backed swap at {}",
+                    plan.extend_kb / 1024,
+                    extension_path()
+                );
+            }
+            Err(e) => eprintln!("warning: no storage extension, zram only: {e}"),
+        }
+    }
     println!("virtual RAM enabled on {dev}; run `x3mem daemon` to let it grow");
     Ok(())
 }
@@ -309,7 +521,10 @@ pub fn apply(plan: Plan, force: bool) -> Result<(), String> {
 /// One step of the daemon: adjust swappiness and add or remove at most one chunk.
 pub fn tick() -> Result<Option<String>, String> {
     require_root()?;
-    let _lock = lock()?;
+    // `apply` or `revert` is running: look again at the next tick.
+    let Some(_lock) = try_lock("lock")? else {
+        return Ok(None);
+    };
     let Some(mut state) = state() else {
         return Ok(None);
     };
@@ -320,8 +535,7 @@ pub fn tick() -> Result<Option<String>, String> {
     let before = state.devices.len();
     // One that cannot be removed yet stays recorded and is tried again.
     state.devices.retain(|dev| {
-        swaps.iter().any(|s| s.name == *dev)
-            || (device_exists(dev) && remove_device(dev).is_err())
+        swaps.iter().any(|s| s.name == *dev) || (device_exists(dev) && remove_device(dev).is_err())
     });
     if state.devices.len() != before {
         save(&state)?;
@@ -360,6 +574,9 @@ pub fn tick() -> Result<Option<String>, String> {
             Ok(Some(format!("added {dev}")))
         }
         Action::Remove(i) => {
+            let Some(_no_recompression) = try_lock(RECOMPRESS_LOCK)? else {
+                return Ok(None);
+            };
             let dev = names[i].clone();
             run("swapoff", &[&dev])?;
             remove_device(&dev)?;
@@ -386,15 +603,21 @@ pub fn revert(force: bool) -> Result<(), String> {
         return Ok(());
     }
     let _lock = lock()?;
+    let _no_recompression = recompress_lock()?;
     let Some(mut state) = state() else {
         return Err("x3mem is not active".into());
     };
     // Put the settings back before draining: swapoff can take many minutes, and
     // nothing after it runs if the process is killed (e.g. a systemd timeout).
-    let restored = write(SWAPPINESS, &state.old_swappiness)
-        .and(write(PAGE_CLUSTER, &state.old_page_cluster));
+    let restored =
+        write(SWAPPINESS, &state.old_swappiness).and(write(PAGE_CLUSTER, &state.old_page_cluster));
     drain(&mut state, force)?;
     restored?;
+    if state.extension.is_some() {
+        remove_extension(force)?;
+        state.extension = None;
+        save(&state)?;
+    }
     fs::remove_file(state_file()).map_err(|e| e.to_string())?;
     println!("virtual RAM removed");
     Ok(())
@@ -495,6 +718,7 @@ mod tests {
             old_page_cluster: "3".into(),
             options: Options::default(),
             devices: vec!["/dev/zram1".into(), "/dev/zram2".into()],
+            extension: Some(extension_path().into()),
         };
         assert_eq!(State::decode(&s.encode()), Some(s));
         assert_eq!(State::decode("x"), None);
