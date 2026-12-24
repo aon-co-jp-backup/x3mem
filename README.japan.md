@@ -167,6 +167,18 @@ root 化済みの端末向けに、Magisk モジュールのひな形が `deploy
 
 ## スマホのバックアップ
 
+### Android アプリ（APK）
+
+[backup-v1.0 リリース](https://github.com/aon-co-jp/x3mem/releases/tag/backup-v1.0)から `x3mem-backup.apk` をダウンロードします（Android 8 以降、提供元不明アプリとして導入。権限は要求しません）。コピー専用で、ファイルの削除・改名・移動は一切しません。
+
+1. バックアップするフォルダを追加します。Android 11 以降はストレージ直下と Download 直下を選べないため、DCIM、Pictures、Documents などを選んでください。
+2. 1つの ZIP に保存（Google ドライブなど）、または 18MB ずつに分割して保存します。
+3. 分割ファイルを Gmail や FTP アプリなどに共有します。結合方法は `RESTORE.txt` に書かれています。
+
+保存先を変えて2部残してください。アプリ専用データ、SMS、連絡先は含まれません。自分でビルドする場合は `deploy/android/apk/build.sh` を使います。
+
+### Termux スクリプト
+
 `deploy/android/backup.sh` は root なしの Termux で動きます。コピーするだけで、何も削除せず、メールの自動送信もしません。
 
 ```sh

@@ -167,6 +167,18 @@ For rooted devices, a Magisk module skeleton is in `deploy/android/magisk`. No A
 
 ## Phone backup
 
+### Android app (APK)
+
+Download `x3mem-backup.apk` from the [backup-v1.0 release](https://github.com/aon-co-jp/x3mem/releases/tag/backup-v1.0) (Android 8 or later, sideload; no permissions requested). It only copies: it never deletes, renames or moves your files.
+
+1. Add the folders to back up. Android 11+ does not allow picking the storage root or the Download root, so pick folders such as DCIM, Pictures or Documents.
+2. Save as one ZIP (for example to Google Drive), or split into 18 MB parts.
+3. Share the parts with Gmail, an FTP app and so on. `RESTORE.txt` explains how to join them.
+
+Keep two copies in different places. App-private data, SMS and contacts are not included. Build it yourself with `deploy/android/apk/build.sh`.
+
+### Termux script
+
 `deploy/android/backup.sh` runs in Termux without root. It only copies; it deletes nothing and sends no mail by itself.
 
 ```sh
