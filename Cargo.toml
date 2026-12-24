@@ -9,6 +9,7 @@ repository = "https://github.com/aon-co-jp/x3mem"
 
 [dependencies]
 libc = "0.2"
+lz4_flex = "0.11"
 open-cpu = { git = "https://github.com/aon-co-jp/open-cpu" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "signal", "sync"] }
 

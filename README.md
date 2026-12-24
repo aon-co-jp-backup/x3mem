@@ -105,6 +105,34 @@ systemctl enable --now x3mem-vram
 
 Not verified on a real GPU. If the VRAM server is killed while the swap is in use, processes holding pages there are killed. A server without a GPU cannot use this.
 
+### `x3mem-gpu`: compressed GPU memory experiment, Ver2 (Windows / Android)
+
+A userspace experiment: 4 KiB pages are LZ4-compressed and kept in GPU memory (CUDA or OpenCL), with overflow to host RAM. It is **not** system swap and does not enlarge the memory the OS sees.
+
+Ver2 is multithreaded and asynchronous: pages are compressed in parallel, one thread owns the GPU, and the store can be shared between threads or used from async code (`write_async` / `read_async`).
+
+```powershell
+cargo build --release --bin x3mem-gpu
+.\target\release\x3mem-gpu.exe bench --backend auto --mib 256 --multiplier 2 --threads 4
+```
+
+Windows installer: copy `x3mem-gpu.exe` to `installer.exe` and run it (installs to `%LOCALAPPDATA%\Programs\x3mem`).
+
+Measured with `--mib 256 --multiplier 2` (all data verified):
+
+| MiB/s (write / read) | GeForce GT 730 | Mali-G68 MC4 |
+|---|---|---|
+| raw copy | 14639 / 183 | 2876 / 4961 |
+| zero (>100:1) | 726 / 728 | 344 / 412 |
+| text (2:1) | 273 / 343 | 152 / 232 |
+| mixed (2:1) | 293 / 351 | 181 / 235 |
+| random (1:1) | 290 / 342 | 176 / 243 |
+| write+read, 1 thread | 178 | 106 |
+| write+read, 4 threads | 554 | 323 |
+| write+read, async (tokio) | 468 | 278 |
+
+With 4 threads, concurrent write+read is about 3x faster than with 1. Random data does not compress and spills to RAM, and all compressed paths remain much slower than a raw copy write.
+
 ## Supported devices
 
 | Device | Support |
