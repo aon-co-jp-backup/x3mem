@@ -166,6 +166,32 @@ GeForce GT 730 (2 GB, Vulkan), 16 CPU threads, llama.cpp b13708, `granite-3.1-1b
 
 Read this as follows: llama.cpp accepts the generated `-ot` rules, and with a realistic GPU speed the tool correctly picks CPU only. **No speedup over CPU only was demonstrated on this machine.** A speedup on a faster GPU, and running models larger than you otherwise could, are **unverified**.
 
+## `x3mem-llm` Ver4: measured placement (`tune`)
+
+Ver3 planned from an assumed GPU speed (`--gpu-gbps 40`), which was wrong for a weak GPU: the plan was slower than not using the GPU at all. Ver4 does not trust the estimate. `tune` runs CPU only, llama.cpp auto, and several x3mem plans (different assumed GPU speeds, all or half of the VRAM) on your machine, re-times the best two, and prints the fastest arguments. `run --tune` uses them directly. It costs one short generation per candidate.
+
+```sh
+x3mem-llm tune model.gguf --llama /path/to/llama.cpp
+x3mem-llm run  model.gguf --llama /path/to/llama.cpp --tune -- -p "Hello"
+```
+
+Measured on the same GT 730 2 GB machine and model as above, default options, two separate runs:
+
+| | tokens/s (run 1) | tokens/s (run 2) |
+|---|---|---|
+| llama.cpp auto | 7.86 | 5.99 |
+| x3mem plan (Ver3, default settings) | 7.37 | 9.19 |
+| `tune` choice (CPU only, re-measured) | 12.57 | 12.62 |
+
+So `tune` was about 1.4-1.7x faster than the Ver3 default plan here. It did **not** beat plain CPU only: it found that CPU only is fastest on this card. A gain on a faster GPU is unverified.
+
+### What was researched, and what software cannot do
+
+- [Toshiba SQBM+](https://www.hokkaido-np.co.jp/article/1329533/) (Simulated Bifurcation) and [Fujitsu Digital Annealer](https://arxiv.org/pdf/1806.08815) search for good combinations. Here they can only choose a placement; they cannot add VRAM or compute. This placement problem is a small chain that exact dynamic programming already solves optimally.
+- DeepSeek: no technique called "folding" was found. ["Parallel Folding"](https://arxiv.org/pdf/2603.07685) is NVIDIA Megatron Core's multi-GPU training method. DeepSeek's [Engram](https://intelligibberish.com/articles/deepseek-engram-memory-architecture-bypass-gpu-restrictions/) is a model architecture, so it cannot be added to an existing GGUF model.
+- [NTT IOWN](https://group.ntt/en/newsrelease/2026/03/02/260302a.html) is optical network hardware. It cannot be implemented in this repository.
+- Online 3D games and DirectX/CUDA workloads are not accelerated by this tool.
+
 ## Supported devices
 
 | Device | Support |

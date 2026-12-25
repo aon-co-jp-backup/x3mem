@@ -166,6 +166,32 @@ GeForce GT 730 (2 GB、Vulkan)、CPU 16 スレッド、llama.cpp b13708、`grani
 
 読み方: 生成した `-ot` の指定を llama.cpp は受け付けます。現実的な GPU 速度を指定すると、CPU のみが正しく選ばれます。**この機械では、CPU のみより速くなることは確認できていません。** より速い GPU での高速化と、通常より大きなモデルが動くことは**未検証**です。
 
+## `x3mem-llm` Ver4: 実測して配置を選ぶ (`tune`)
+
+Ver3 は GPU の速度を仮定値 (`--gpu-gbps 40`) で計画していたため、弱い GPU では外れ、GPU を使わない場合より遅くなることがありました。Ver4 は推定値を信用しません。`tune` は、CPU のみ、llama.cpp の自動配置、複数の x3mem の計画 (GPU 速度の仮定を変え、VRAM を全部または半分使う) を実機で実行し、上位 2 つを測り直して、最も速い引数を表示します。`run --tune` はその引数をそのまま使います。候補ごとに短い生成 1 回分の時間がかかります。
+
+```sh
+x3mem-llm tune model.gguf --llama /path/to/llama.cpp
+x3mem-llm run  model.gguf --llama /path/to/llama.cpp --tune -- -p "Hello"
+```
+
+上と同じ GT 730 2 GB の機械とモデルで、初期設定のまま 2 回測った結果:
+
+| | tokens/s (run 1) | tokens/s (run 2) |
+|---|---|---|
+| llama.cpp auto | 7.86 | 5.99 |
+| x3mem plan (Ver3, default settings) | 7.37 | 9.19 |
+| `tune` choice (CPU only, re-measured) | 12.57 | 12.62 |
+
+この機械では `tune` の結果は Ver3 の初期計画より約 1.4〜1.7 倍速くなりました。CPU のみより速くは**なっていません**。このカードでは CPU のみが最速だと分かった、という結果です。より速い GPU で効果があるかは未検証です。
+
+### 調査した技術と、ソフトウェアではできないこと
+
+- [東芝 SQBM+](https://www.hokkaido-np.co.jp/article/1329533/) (シミュレーテッド分岐) と[富士通デジタルアニーラ](https://arxiv.org/pdf/1806.08815)は良い組み合わせを探す技術です。ここでは配置を選ぶことしかできず、VRAM や計算能力は増えません。この配置問題は小さな一列の問題で、厳密な動的計画法で最適解が出ます。
+- DeepSeek: 「折りたたみ」という名前の技術は見つかりませんでした。["Parallel Folding"](https://arxiv.org/pdf/2603.07685) は NVIDIA Megatron Core の複数 GPU 学習の手法です。DeepSeek の [Engram](https://intelligibberish.com/articles/deepseek-engram-memory-architecture-bypass-gpu-restrictions/) はモデルの構造なので、既存の GGUF モデルには後から追加できません。
+- [NTT IOWN](https://group.ntt/en/newsrelease/2026/03/02/260302a.html) は光ネットワークのハードウェアです。このリポジトリでは実装できません。
+- オンライン 3D ゲームや DirectX / CUDA の処理は、このツールでは速くなりません。
+
 ## 対応する機器
 
 | 機器 | 対応 |
