@@ -133,6 +133,39 @@ Windows 版インストーラー: `x3mem-gpu.exe` を `installer.exe` にコピ�
 
 4 スレッドでの同時書込+読込は、1 スレッドの約 3 倍の速度です。ランダムデータは圧縮できず RAM にあふれます。また、圧縮を通す書き込みは、そのままのコピーよりかなり遅いままです。
 
+## `x3mem-llm` (Ver3): 少し大きなローカル LLM 向けの CPU + GPU 配置 (実験的機能)
+
+1 枚の GPU に収まらない GGUF モデル向けです。GGUF のヘッダーを読み、どの層・MoE エキスパートを GPU に置き、どれを CPU の RAM に残すかを決めて、[llama.cpp](https://github.com/ggml-org/llama.cpp) を対応するオプション (`-ot` / `-nkvo`、CPU だけの方が速い場合は `-ngl 0`) で実行します。
+
+```powershell
+cargo build --release --bin x3mem-llm
+.\target\release\x3mem-llm.exe plan  model.gguf --vram 1700 --gpu-gbps 14
+.\target\release\x3mem-llm.exe bench model.gguf --llama <llama.cpp dir> --vram 1700 --gpu-gbps 14
+.\target\release\x3mem-llm.exe run   model.gguf --llama <llama.cpp dir> --vram 1700 --gpu-gbps 14
+```
+
+**`--gpu-gbps` (GPU のメモリ速度) と `--vram` (空き VRAM) は指定してください。** 初期値の 40 GB/s は実測していない仮定で、性能の低い GPU では誤りです。値が違うと、CPU だけより大幅に遅い配置になることがあります。自動取得する空き VRAM (`nvidia-smi`) は、llama.cpp の表示と異なる場合があります。
+
+### 組み合わせた技術
+
+- **CPU と GPU の異種混在配置**: KTransformers の考え方です (「DeepSeek を 1 枚の GPU で動かす、折りたたみのような名前の技術」は、これだと解釈しました。手がかりは曖昧です)。KTransformers のコードではなく、考え方を llama.cpp のオプションで表現したものです。
+- **東芝の「疑似量子」計算**: 弾道型シミュレーテッド分岐 (Simulated Bifurcation) を自前で実装し、配置の探索に使います。東芝の製品 SQBM+ ではありません。
+- **[open-cpu](https://github.com/aon-co-jp/open-cpu)**: CPU の機能の表示に使います。
+- **open-directx、open-cuda、aruaru-llm**: `x3mem-llm` では**使っていません**。GPU の計算はすべて llama.cpp が行います。
+
+### 実測
+
+GeForce GT 730 (2 GB、Vulkan)、CPU 16 スレッド、llama.cpp b13708、`granite-3.1-1b-a400m-instruct` Q4_K_M (MoE、782 MiB)、ctx 4096、64 トークン、各 1 回 (ばらつきがあります)。単位は tokens/秒:
+
+| `--gpu-gbps` / `--vram` | 選ばれた配置 | CPU のみ | x3mem の配置 | llama.cpp 自動 |
+|---|---|---|---|---|
+| 14 / 1700 | CPU のみ | 12.88 | 12.87 | 9.35 |
+| 14 / 700 | CPU のみ | 12.12 | 12.51 | 10.21 |
+| 100 / 1700 (楽観的すぎる値) | ほぼ GPU | 11.79 | 7.00 | 6.85 |
+| 100 / 800 (楽観的すぎる値) | エキスパートを分割 (`-ot`) | 11.68 | 3.90 | 12.50 |
+
+読み方: 生成した `-ot` の指定を llama.cpp は受け付けます。現実的な GPU 速度を指定すると、CPU のみが正しく選ばれます。**この機械では、CPU のみより速くなることは確認できていません。** より速い GPU での高速化と、通常より大きなモデルが動くことは**未検証**です。
+
 ## 対応する機器
 
 | 機器 | 対応 |

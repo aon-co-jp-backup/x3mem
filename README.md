@@ -133,6 +133,39 @@ Measured with `--mib 256 --multiplier 2` (all data verified):
 
 With 4 threads, concurrent write+read is about 3x faster than with 1. Random data does not compress and spills to RAM, and all compressed paths remain much slower than a raw copy write.
 
+## `x3mem-llm` (Ver3): CPU + GPU placement for larger local LLMs — experimental
+
+For GGUF models that do not fit in one GPU. It reads the GGUF header, decides which layers and MoE experts go to the GPU and which stay in CPU RAM, and runs [llama.cpp](https://github.com/ggml-org/llama.cpp) with the matching options (`-ot` / `-nkvo`, or `-ngl 0` when the CPU alone is faster).
+
+```powershell
+cargo build --release --bin x3mem-llm
+.\target\release\x3mem-llm.exe plan  model.gguf --vram 1700 --gpu-gbps 14
+.\target\release\x3mem-llm.exe bench model.gguf --llama <llama.cpp dir> --vram 1700 --gpu-gbps 14
+.\target\release\x3mem-llm.exe run   model.gguf --llama <llama.cpp dir> --vram 1700 --gpu-gbps 14
+```
+
+**Set `--gpu-gbps` (your GPU memory speed) and `--vram` (free VRAM).** The default of 40 GB/s is an unmeasured assumption and is wrong for weak GPUs; a wrong value can make the plan much slower than CPU only. Auto-detected free VRAM (`nvidia-smi`) can differ from what llama.cpp reports.
+
+### What is combined
+
+- **Heterogeneous CPU/GPU placement**: the idea behind KTransformers (our reading of the "folding-like name" technology used to run DeepSeek on a single GPU; the description was vague). This is not KTransformers code, only the idea expressed through llama.cpp options.
+- **Toshiba "quantum-inspired" computing**: our own implementation of ballistic Simulated Bifurcation, used for the placement search. It is not Toshiba's SQBM+ product.
+- **[open-cpu](https://github.com/aon-co-jp/open-cpu)**: used to report the CPU features.
+- **open-directx, open-cuda, aruaru-llm**: **not used** by `x3mem-llm`. GPU computation is done entirely by llama.cpp.
+
+### Measured
+
+GeForce GT 730 (2 GB, Vulkan), 16 CPU threads, llama.cpp b13708, `granite-3.1-1b-a400m-instruct` Q4_K_M (MoE, 782 MiB), ctx 4096, 64 tokens, one run each (expect noise). Tokens per second:
+
+| `--gpu-gbps` / `--vram` | plan chosen | CPU only | x3mem plan | llama.cpp auto |
+|---|---|---|---|---|
+| 14 / 1700 | CPU only | 12.88 | 12.87 | 9.35 |
+| 14 / 700 | CPU only | 12.12 | 12.51 | 10.21 |
+| 100 / 1700 (too optimistic) | mostly GPU | 11.79 | 7.00 | 6.85 |
+| 100 / 800 (too optimistic) | split experts (`-ot`) | 11.68 | 3.90 | 12.50 |
+
+Read this as follows: llama.cpp accepts the generated `-ot` rules, and with a realistic GPU speed the tool correctly picks CPU only. **No speedup over CPU only was demonstrated on this machine.** A speedup on a faster GPU, and running models larger than you otherwise could, are **unverified**.
+
 ## Supported devices
 
 | Device | Support |
