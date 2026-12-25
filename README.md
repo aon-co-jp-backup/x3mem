@@ -61,7 +61,7 @@ Options for `plan` and `apply`: `--multiplier 1.5..4` (default 3), `--limit-perc
 - `--limit-percent` is the RAM budget for compressed data. It is a soft limit: no per-device `mem_limit` is set, because hitting it makes swap writes fail (the v1 bug). Over budget, growth stops and swappiness is lowered
 - `vm.swappiness` and `vm.page-cluster` are changed; `revert` restores the previous values
 
-`revert` refuses to run when the swapped data would not fit in the available RAM (`--force` overrides this). While the system is shutting down, x3mem skips its own swapoff to avoid stalling the reboot; systemd may still deactivate the swap itself. `revert` retries while a device is briefly busy. It restores both settings before removing the devices, so they are back even if removal fails or is interrupted; run `revert` again to remove any device that is left.
+`revert` refuses to run when the swapped data would not fit in the available RAM (`--force` overrides this). While the system is shutting down, x3mem skips its own swapoff to avoid stalling the reboot; systemd may still deactivate the swap itself. `revert` retries while a device is briefly busy. It restores both settings before removing the devices, so they are back even if removal fails or is interrupted; run `revert` again to remove any device that is left. When x3mem is not active, `revert` does nothing and succeeds.
 
 Compression runs on the CPUs inside the kernel. GPUs are not used for compression (see the experimental VRAM swap below): CUDA cannot accelerate kernel zram, and Linux has no DirectX.
 
@@ -191,6 +191,15 @@ So `tune` was about 1.4-1.7x faster than the Ver3 default plan here. It did **no
 - DeepSeek: no technique called "folding" was found. ["Parallel Folding"](https://arxiv.org/pdf/2603.07685) is NVIDIA Megatron Core's multi-GPU training method. DeepSeek's [Engram](https://intelligibberish.com/articles/deepseek-engram-memory-architecture-bypass-gpu-restrictions/) is a model architecture, so it cannot be added to an existing GGUF model.
 - [NTT IOWN](https://group.ntt/en/newsrelease/2026/03/02/260302a.html) is optical network hardware. It cannot be implemented in this repository.
 - Online 3D games and DirectX/CUDA workloads are not accelerated by this tool.
+
+## `x3mem-llm` Ver5: any number of GPUs, multi-CPU, power limits
+
+- GPUs are detected from `llama --list-devices` (any vendor and any count, mixed NVIDIA / AMD / Intel included), falling back to `nvidia-smi`. A card exposed by several backends is counted once.
+- `--device <a,b>` selects llama.cpp devices (e.g. `Vulkan0,Vulkan2`), `--vram <MiB,...>` sets free VRAM per GPU, `--reserve <MiB>` keeps memory free on each GPU (default 300).
+- Physical cores are counted across all CPU sockets, NUMA nodes are detected, and the model file is pre-read by multiple threads before llama.cpp maps it.
+- `x3mem-llm power` shows each GPU's power status, `power --restore` puts back saved limits, and `--power-limit <W>` caps each GPU while llama.cpp runs. Changing limits needs administrator/root; the previous limits are restored afterwards.
+
+Limits of what has been verified: multi-GPU handling was tested only with simulated device lists. The only real card available was a GeForce GT 730 (2 GB), which reports no power values, and no speed gain has been demonstrated.
 
 ## Supported devices
 

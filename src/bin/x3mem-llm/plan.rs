@@ -103,11 +103,15 @@ pub fn make(m: &Model, hw: &Machine, ctx: u64, quant_kv: bool) -> Plan {
         capacity: budget - if kv_on_gpu { kv_bytes } else { 0 },
         switch: hw.switch_ms,
     };
-    let answers = [
-        ("exact", sbm::exact(&p)),
-        ("greedy", sbm::greedy(&p)),
-        ("sbm", sbm::sbm(&p, hw.threads.min(16), 2000)),
-    ];
+    // The three solvers are independent, so they run at the same time.
+    let answers = std::thread::scope(|s| {
+        let exact = s.spawn(|| sbm::exact(&p));
+        let greedy = s.spawn(|| sbm::greedy(&p));
+        // At least 4 restarts even on small CPUs, so quality does not depend on it.
+        let sbm = sbm::sbm(&p, hw.threads.clamp(4, 16), 2000);
+        let exact = exact.join().expect("exact solver");
+        [("exact", exact), ("greedy", greedy.join().expect("greedy solver")), ("sbm", sbm)]
+    });
     let scores = answers.iter().map(|(n, x)| (*n, p.cost(x))).collect();
     let (solver, x) = answers
         .into_iter()

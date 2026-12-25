@@ -61,7 +61,7 @@ x3mem hw                     # detected CPU and GPU
 - `--limit-percent` は圧縮データに使う RAM の目安です。強制的な上限ではありません。デバイスに `mem_limit` を設定すると、上限に達したときにスワップの書き込みが失敗するためです（v1 の不具合）。超えた場合は拡張を止め、swappiness を下げます
 - `vm.swappiness` と `vm.page-cluster` を変更します。元の値は `revert` で戻します
 
-退避中のデータが空きメモリに収まらない場合、`revert` は実行を拒否します（`--force` で強制できます）。システムのシャットダウン中は、再起動が止まらないように x3mem 自身の swapoff を省略します。ただし systemd がスワップを解除することはあります。デバイスが一時的に使用中の場合、`revert` は再試行します。2 つの設定はデバイスを削除する前に元に戻すため、削除が失敗または中断しても戻った状態になります。デバイスが残った場合は、もう一度 `revert` を実行してください。
+退避中のデータが空きメモリに収まらない場合、`revert` は実行を拒否します（`--force` で強制できます）。システムのシャットダウン中は、再起動が止まらないように x3mem 自身の swapoff を省略します。ただし systemd がスワップを解除することはあります。デバイスが一時的に使用中の場合、`revert` は再試行します。2 つの設定はデバイスを削除する前に元に戻すため、削除が失敗または中断しても戻った状態になります。デバイスが残った場合は、もう一度 `revert` を実行してください。x3mem が無効な場合、`revert` は何もせず正常終了します。
 
 圧縮はカーネル内で CPU が行います。圧縮には GPU を使いません（下の実験的な VRAM スワップを参照）。カーネルの zram は CUDA で高速化できず、Linux には DirectX がありません。
 
@@ -191,6 +191,15 @@ x3mem-llm run  model.gguf --llama /path/to/llama.cpp --tune -- -p "Hello"
 - DeepSeek: 「折りたたみ」という名前の技術は見つかりませんでした。["Parallel Folding"](https://arxiv.org/pdf/2603.07685) は NVIDIA Megatron Core の複数 GPU 学習の手法です。DeepSeek の [Engram](https://intelligibberish.com/articles/deepseek-engram-memory-architecture-bypass-gpu-restrictions/) はモデルの構造なので、既存の GGUF モデルには後から追加できません。
 - [NTT IOWN](https://group.ntt/en/newsrelease/2026/03/02/260302a.html) は光ネットワークのハードウェアです。このリポジトリでは実装できません。
 - オンライン 3D ゲームや DirectX / CUDA の処理は、このツールでは速くなりません。
+
+## `x3mem-llm` Ver5: GPU の枚数を問わない対応、複数 CPU、電力上限
+
+- GPU は `llama --list-devices` から検出します（メーカー・枚数を問わず、NVIDIA / AMD / Intel の混在も可）。取れない場合は `nvidia-smi` を使います。複数のバックエンドに現れる同じカードは 1 枚として数えます。
+- `--device <a,b>` で llama.cpp のデバイスを選び（例 `Vulkan0,Vulkan2`）、`--vram <MiB,...>` で GPU ごとの空き VRAM、`--reserve <MiB>` で各 GPU に残す量（既定 300）を指定します。
+- 全 CPU ソケットの物理コアを数え、NUMA ノードを検出し、llama.cpp がマップする前にモデルファイルを複数スレッドで先読みします。
+- `x3mem-llm power` で電力状況を表示し、`power --restore` で保存した上限に戻します。`--power-limit <W>` は実行中だけ各 GPU を制限し、終了後に元へ戻します（管理者/root が必要）。
+
+確認できた範囲の限界: 複数 GPU の処理は模擬のデバイス一覧でのみテストしました。実機は GeForce GT 730 (2 GB) 1 枚だけで、このカードは電力値を報告せず、速度向上も確認できていません。
 
 ## 対応する機器
 

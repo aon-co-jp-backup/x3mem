@@ -42,17 +42,25 @@ impl Problem {
                 None => break,
             }
         }
-        let mut best = self.cost(x);
+        // A flip only changes its own gain, weight and two boundaries, so each
+        // one is priced in O(1) instead of recomputing the whole cost.
+        let mut used = self.used(x);
         loop {
             let mut improved = false;
             for i in 0..x.len() {
-                x[i] = !x[i];
-                let c = self.cost(x);
-                if c < best - 1e-12 {
-                    best = c;
+                let on = !x[i];
+                let total = if on { used + self.weight[i] } else { used - self.weight[i] };
+                if total > self.capacity {
+                    continue;
+                }
+                let mut delta = if on { -self.gain[i] } else { self.gain[i] };
+                for j in [i.checked_sub(1), (i + 1 < x.len()).then_some(i + 1)].into_iter().flatten() {
+                    delta += if x[j] == on { -self.switch } else { self.switch };
+                }
+                if delta < -1e-12 {
+                    x[i] = on;
+                    used = total;
                     improved = true;
-                } else {
-                    x[i] = !x[i];
                 }
             }
             if !improved {

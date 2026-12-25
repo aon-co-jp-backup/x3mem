@@ -605,7 +605,9 @@ pub fn revert(force: bool) -> Result<(), String> {
     let _lock = lock()?;
     let _no_recompression = recompress_lock()?;
     let Some(mut state) = state() else {
-        return Err("x3mem is not active".into());
+        // Not an error: `systemctl stop` after a manual revert must not fail the unit.
+        println!("x3mem is not active");
+        return Ok(());
     };
     // Put the settings back before draining: swapoff can take many minutes, and
     // nothing after it runs if the process is killed (e.g. a systemd timeout).
